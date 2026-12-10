@@ -1,795 +1,1005 @@
-# streamlit_abba_noneq_v_7_9.py
-# -------------------------------------------------------------
-# ABBA noneq — Cloud-ready met extras:
-# - Pumpstations (Almere + Urk) ophalen en kiezen (code of naam)
-# - Prefix automatisch uit keuze
-# - Vast: bitmask bit 9 voor P1 en P2
-# - s_u verwijderd (vast 1.0)
-# - debiet_in uit waterhoogte (positief = instroom)
-# - pompdebiet = status × debiet (alleen bij uitstroom, dus debiet<0), positief geplot
-# - status ×1000 visueel
-# - KPI's: draaiuren, schakelingen, debiet/draaiuren
-# - Export naar Excel (inputs, outputs, KPIs)
-# - Clipping alleen voor debiet-lijn
-# -------------------------------------------------------------
+"""ABBA Almere dashboard. See README.md and TECHNIEK.md for operation and methods."""
 from __future__ import annotations
-from typing import Optional, Tuple
-import io
+
 import base64
+import io
+from dataclasses import dataclass
+from datetime import date, datetime, time, timedelta
+from typing import Any
 
 import numpy as np
 import pandas as pd
+import plotly.graph_objects as go
 import requests
+import streamlit as st
+from pandas.api.types import is_datetime64_any_dtype
+from plotly.subplots import make_subplots
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
-from pandas.api.types import is_datetime64_any_dtype, is_datetime64tz_dtype
+from zoneinfo import ZoneInfo
+from security import api_url, MAX_PAGES
+from rain_analysis import aggregate, lag_correlations, analysis_inflow, regression_indicators
 
-import streamlit as st
-import altair as alt
-import pytz
+# -----------------------------------------------------------------------------
+# Config
+# -----------------------------------------------------------------------------
+st.set_page_config(page_title="ABBA Almere", page_icon="💧", layout="wide")
 
-# ---------- BASIS ----------
-st.set_page_config(page_title="ABBA noneq — v7.9", layout="wide")
-EU_TZ = pytz.timezone("Europe/Amsterdam")
+APP_VERSION = "2026.14"
+EU_TZ = ZoneInfo("Europe/Amsterdam")
 LIZARD_BASE = "https://flevoland.lizard.net/api/v4"
 RASTER_UUID_PRECIP = "730d6675-35dd-4a35-aa9b-bfb8155f9ca7"  # 5-min neerslag
+PUMP_ORGANISATIONS = "Almere,Urk"
+BIT_INDEX_P1 = 9
+BIT_INDEX_P2 = 9
+MAX_QUERY_DAYS = 31
 
-# HTTP session met retries/backoff
-SESSION = requests.Session()
-_retry = Retry(
-    total=3, connect=3, read=3, status=3,
-    backoff_factor=0.7,
-    status_forcelist=[429, 500, 502, 503, 504],
-    allowed_methods=["GET"],
-    raise_on_status=False,
-)
-_adapter = HTTPAdapter(max_retries=_retry, pool_connections=10, pool_maxsize=10)
-SESSION.mount("https://", _adapter)
-SESSION.mount("http://", _adapter)
 
-# ---------- Helper utils ----------
-def _headers() -> dict:
-    up = f"__key__:{(st.session_state.get('__lizard_token__') or '').strip()}"
-    return {"Accept": "application/json", "Authorization": f"Basic {base64.b64encode(up.encode()).decode()}"}
 
-def _get(url: str, params: Optional[dict] = None, timeout: Tuple[float,float] = (5.0, 25.0)) -> dict:
+@dataclass(frozen=True)
+class Period:
+    start_utc: pd.Timestamp
+    end_utc: pd.Timestamp
+
+    @property
+    def label(self) -> str:
+        start = self.start_utc.tz_convert(EU_TZ).strftime("%Y-%m-%d %H:%M")
+        end = self.end_utc.tz_convert(EU_TZ).strftime("%Y-%m-%d %H:%M")
+        return f"{start} t/m {end}"
+
+
+# -----------------------------------------------------------------------------
+# HTTP / Lizard helpers
+# -----------------------------------------------------------------------------
+def get_session() -> requests.Session:
+    retry = Retry(
+        total=3,
+        connect=3,
+        read=3,
+        status=3,
+        backoff_factor=0.7,
+        status_forcelist=[429, 500, 502, 503, 504],
+        allowed_methods=["GET"],
+        raise_on_status=False,
+    )
+    adapter = HTTPAdapter(max_retries=retry, pool_connections=20, pool_maxsize=20)
+    session = requests.Session()
+    session.mount("https://", adapter)
+    return session
+
+
+def get_token_from_secrets() -> str:
+    """Optional convenience: put LIZARD_API_KEY in .streamlit/secrets.toml."""
     try:
-        r = SESSION.get(url, params=params, headers=_headers(), timeout=timeout)
-        if r.status_code == 401:
-            st.error("401 Unauthorized — controleer je API key.")
+        return str(st.secrets.get("LIZARD_API_KEY", "") or "").strip()
+    except Exception:
+        return ""
+
+
+def auth_headers(token: str) -> dict[str, str]:
+    username_password = f"__key__:{token.strip()}"
+    encoded = base64.b64encode(username_password.encode()).decode()
+    return {"Accept": "application/json", "Authorization": f"Basic {encoded}"}
+
+
+def lizard_get(token: str, path_or_url: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+    try:
+        url = api_url(path_or_url)
+        with get_session() as session:
+            response = session.get(url, params=params, headers=auth_headers(token),
+                                   timeout=(5.0, 30.0), allow_redirects=False)
+        if 300 <= response.status_code < 400:
+            raise ValueError("Onverwachte redirect")
+        if response.status_code == 401:
+            st.error("401 Unauthorized — controleer de Lizard API key.")
             st.stop()
-        r.raise_for_status()
-        return r.json()
-    except requests.exceptions.ConnectTimeout:
-        st.error("Timeout bij verbinden met Lizard (connect).")
+        response.raise_for_status()
+        return response.json()
+    except requests.exceptions.Timeout:
+        st.error("Timeout bij ophalen van data uit Lizard. Probeer een kortere periode of later opnieuw.")
         st.stop()
-    except requests.exceptions.ReadTimeout:
-        st.error("Timeout bij lezen van Lizard (read).")
-        st.stop()
-    except requests.exceptions.RequestException as e:
-        st.error(f"Netwerkfout naar Lizard: {e}")
+    except (requests.exceptions.RequestException, ValueError):
+        st.error("Lizard-verzoek mislukt. Controleer verbinding, rechten en API-configuratie.")
         st.stop()
 
-def _to_local(ts):
-    s = pd.to_datetime(ts, utc=True)
-    return s.dt.tz_convert(EU_TZ) if isinstance(s, pd.Series) else s.tz_convert(EU_TZ)
 
-def _clip(df: pd.DataFrame, col: str, lo: float, hi: float) -> pd.Series:
-    if col not in df.columns:
-        return pd.Series(np.nan, index=df.index)
-    return df[col].clip(lower=lo, upper=hi)
+def get_all_pages(token: str, path: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    url: str | None = path
+    current_params: dict[str, Any] | None = params
+    seen = set()
+    while url:
+        if url in seen or len(seen) >= MAX_PAGES:
+            st.error("Paginering afgebroken: herhaling of te veel pagina’s. Kies een kortere periode.")
+            st.stop()
+        seen.add(url)
+        data = lizard_get(token, url, current_params)
+        rows.extend(data.get("results", []))
+        url = data.get("next")
+        current_params = None
+    return rows
 
-# ---------- API helpers ----------
-@st.cache_data(ttl=300)
-def list_pumpstations() -> pd.DataFrame:
-    """Alle gemalen (Almere + Urk) met code en name."""
-    url = f"{LIZARD_BASE}/pumpstations/"
-    params = {"organisation__name__in": "Almere,Urk", "page_size": 100}
+
+# -----------------------------------------------------------------------------
+# Data ophalen
+# -----------------------------------------------------------------------------
+@st.cache_data(ttl=300, max_entries=128, show_spinner=False)
+def list_pumpstations(token: str) -> pd.DataFrame:
     rows = []
-    while True:
-        data = _get(url, params)
-        for p in data.get("results", []):
-            rows.append({
-                "uuid": p.get("uuid"),
-                "code": (p.get("code") or "").strip(),
-                "name": (p.get("name") or "").strip(),
-            })
-        next_url = data.get("next")
-        if not next_url:
-            break
-        url, params = next_url, None
+    for pump in get_all_pages(
+        token,
+        "/pumpstations/",
+        {"organisation__name__in": PUMP_ORGANISATIONS, "page_size": 100},
+    ):
+        code = str(pump.get("code") or "").strip()
+        name = str(pump.get("name") or "").strip()
+        if not code and not name:
+            continue
+        rows.append({"uuid": pump.get("uuid"), "code": code, "name": name})
+
     df = pd.DataFrame(rows)
-    if not df.empty:
-        df["label_code"] = df["code"] + " — " + df["name"]
-        df["label_name"] = df["name"] + " — " + df["code"]
+    if df.empty:
+        return df
+
+    df["label_code"] = df["code"] + " — " + df["name"]
+    df["label_name"] = df["name"] + " — " + df["code"]
     return df
 
-@st.cache_data(ttl=300)
-def list_timeseries_for_prefix(prefix: str) -> pd.DataFrame:
-    url = f"{LIZARD_BASE}/timeseries/"
-    params = {
-        "location__code__startswith": prefix,
-        "page_size": 500,
-        "expand": "observation_type,location",
-    }
+
+@st.cache_data(ttl=300, max_entries=128, show_spinner=False)
+def list_timeseries_for_prefix(token: str, prefix: str) -> pd.DataFrame:
     rows = []
-    while True:
-        data = _get(url, params)
-        for ts in data.get("results", []):
-            obs = ts.get("observation_type") or {}
-            param_name, unit_name = "", ""
-            if isinstance(obs, dict):
-                p = obs.get("parameter"); u = obs.get("unit")
-                if isinstance(p, dict):
-                    param_name = (p.get("name") or p.get("code") or "").strip()
-                elif isinstance(p, str):
-                    param_name = p.strip()
-                if isinstance(u, dict):
-                    unit_name = (u.get("name") or u.get("symbol") or "").strip()
-                elif isinstance(u, str):
-                    unit_name = u.strip()
-            label = (ts.get("label") or ts.get("name") or ts.get("code") or "").strip()
-            code  = (ts.get("code") or "").strip()
-            loc   = ts.get("location") or {}
-            loc_code = (loc.get("code") or "").strip() if isinstance(loc, dict) else ""
-            loc_uuid = (loc.get("uuid") or "").strip() if isinstance(loc, dict) else ""
-            base = param_name or label or code or ts.get("uuid", "")
-            nice = f"{loc_code} · {base}" if loc_code else base
-            if code:
-                nice = f"{nice} ({code})"
-            rows.append({
+    for ts in get_all_pages(
+        token,
+        "/timeseries/",
+        {
+            "location__code__startswith": prefix,
+            "page_size": 500,
+            "expand": "observation_type,location",
+        },
+    ):
+        observation = ts.get("observation_type") or {}
+        parameter = observation.get("parameter") if isinstance(observation, dict) else None
+        unit = observation.get("unit") if isinstance(observation, dict) else None
+        parameter_name = (parameter.get("name") or parameter.get("code") or "").strip() if isinstance(parameter, dict) else str(parameter or "").strip()
+        unit_name = (unit.get("name") or unit.get("symbol") or "").strip() if isinstance(unit, dict) else str(unit or "").strip()
+
+        location = ts.get("location") or {}
+        location_code = str(location.get("code") or "").strip() if isinstance(location, dict) else ""
+        location_uuid = str(location.get("uuid") or "").strip() if isinstance(location, dict) else ""
+        label = str(ts.get("label") or ts.get("name") or ts.get("code") or "").strip()
+        code = str(ts.get("code") or "").strip()
+        base_label = parameter_name or label or code or str(ts.get("uuid") or "")
+        nice = f"{location_code} · {base_label}" if location_code else base_label
+        if code:
+            nice = f"{nice} ({code})"
+
+        rows.append(
+            {
                 "uuid": ts.get("uuid"),
-                "param": (param_name or "").lower(),
+                "param": parameter_name.lower(),
                 "unit": unit_name,
                 "label": label,
                 "code": code,
-                "location": loc_code,
-                "location_uuid": loc_uuid,
+                "location": location_code,
+                "location_uuid": location_uuid,
                 "nice": nice,
-            })
-        next_url = data.get("next")
-        if not next_url:
-            break
-        url, params = next_url, None
-    return pd.DataFrame(rows)
+            }
+        )
 
-@st.cache_data(ttl=300)
-def get_lt5_metadata(prefix: str) -> dict:
-    exact = _get(f"{LIZARD_BASE}/locations/", {"code": f"{prefix}#LT5", "page_size": 1})
+    df = pd.DataFrame(rows)
+    if df.empty:
+        return df
+    return df.sort_values("nice", key=lambda s: s.str.casefold()).reset_index(drop=True)
+
+
+@st.cache_data(ttl=300, max_entries=128, show_spinner=False)
+def get_lt5_metadata(token: str, prefix: str) -> dict[str, Any]:
+    exact = lizard_get(token, "/locations/", {"code": f"{prefix}#LT5", "page_size": 1})
     results = exact.get("results", [])
     if not results:
-        starts = _get(f"{LIZARD_BASE}/locations/", {"code__startswith": f"{prefix}%23LT5", "page_size": 1})
+        starts = lizard_get(token, "/locations/", {"code__startswith": f"{prefix}#LT5", "page_size": 1})
         results = starts.get("results", [])
-        if not results:
-            return {}
-    detail = _get(f"{LIZARD_BASE}/locations/{results[0]['uuid']}/")
+    if not results:
+        return {}
+    detail = lizard_get(token, f"/locations/{results[0]['uuid']}/")
     return detail.get("extra_metadata") or {}
 
-@st.cache_data(ttl=300)
-def get_location_detail(loc_uuid: str) -> dict:
-    if not loc_uuid:
-        return {}
-    return _get(f"{LIZARD_BASE}/locations/{loc_uuid}/")
 
-@st.cache_data(ttl=300)
-def fetch_events(ts_uuid: str, start_iso: str, end_iso: str) -> pd.DataFrame:
+@st.cache_data(ttl=300, max_entries=128, show_spinner=False)
+def get_location_detail(token: str, loc_uuid: str) -> dict[str, Any]:
+    return lizard_get(token, f"/locations/{loc_uuid}/") if loc_uuid else {}
+
+
+@st.cache_data(ttl=300, max_entries=128, show_spinner=False)
+def fetch_events(token: str, ts_uuid: str | None, start_iso: str, end_iso: str) -> pd.DataFrame:
+    """Haal alle eventpagina’s op en normaliseer timestamps naar UTC."""
     if not ts_uuid:
-        return pd.DataFrame(columns=["time","value"])
-    url = f"{LIZARD_BASE}/timeseries/{ts_uuid}/events/"
-    params = {"time__gte": start_iso, "time__lte": end_iso, "page_size": 2000}
+        return pd.DataFrame(columns=["time", "value"])
     rows = []
-    while True:
-        data = _get(url, params)
-        for e in data.get("results", []):
-            rows.append((pd.to_datetime(e["time"], utc=True), e.get("value")))
-        next_url = data.get("next")
-        if not next_url:
-            break
-        url, params = next_url, None
-    df = pd.DataFrame(rows, columns=["time","value"]) if rows else pd.DataFrame(columns=["time","value"])
-    if not df.empty:
-        df["value"] = pd.to_numeric(df["value"], errors="coerce")
-        df = df.dropna(subset=["value"]).sort_values("time")
-    return df
+    for event in get_all_pages(
+        token,
+        f"/timeseries/{ts_uuid}/events/",
+        {"time__gte": start_iso, "time__lte": end_iso, "page_size": 5000},
+    ):
+        rows.append((pd.to_datetime(event.get("time"), utc=True), event.get("value")))
 
-@st.cache_data(ttl=300)
-def fetch_precip_raster(lat: float, lon: float, start_iso: str, end_iso: str, interval: str = "5m") -> pd.DataFrame:
-    url = f"{LIZARD_BASE}/rasters/{RASTER_UUID_PRECIP}/point/"
-    params = {"geom": f"POINT({lon} {lat})", "srs": "EPSG:4326", "start": start_iso, "end": end_iso, "interval": interval}
-    data = _get(url, params)
-    if isinstance(data, dict):
-        if "values" in data and isinstance(data["values"], list):
-            df = pd.DataFrame(data["values"], columns=["time","neerslag"])
-        elif "results" in data and isinstance(data["results"], list):
-            df = pd.DataFrame([(row.get("time"), row.get("value")) for row in data["results"]], columns=["time","neerslag"])
-        else:
-            df = pd.DataFrame(columns=["time","neerslag"])
+    df = pd.DataFrame(rows, columns=["time", "value"])
+    if df.empty:
+        return df
+    df["value"] = pd.to_numeric(df["value"], errors="coerce")
+    return df.dropna(subset=["time", "value"]).drop_duplicates("time", keep="last").sort_values("time").reset_index(drop=True)
+
+
+@st.cache_data(ttl=300, max_entries=128, show_spinner=False)
+def fetch_precip_raster(token: str, lat: float, lon: float, start_iso: str, end_iso: str, interval: str = "5m") -> pd.DataFrame:
+    """Haal puntneerslag op; eenheid en tijdlabel moeten worden bevestigd."""
+    data = lizard_get(
+        token,
+        f"/rasters/{RASTER_UUID_PRECIP}/point/",
+        {"geom": f"POINT({lon} {lat})", "srs": "EPSG:4326", "start": start_iso, "end": end_iso, "interval": interval},
+    )
+    if isinstance(data, dict) and isinstance(data.get("values"), list):
+        df = pd.DataFrame(data["values"], columns=["time", "neerslag"])
+    elif isinstance(data, dict) and isinstance(data.get("results"), list):
+        df = pd.DataFrame([(row.get("time"), row.get("value")) for row in data["results"]], columns=["time", "neerslag"])
     else:
-        df = pd.DataFrame(columns=["time","neerslag"])
-    if not df.empty:
-        df["time"] = pd.to_datetime(df["time"], utc=True, errors="coerce")
-        df["neerslag"] = pd.to_numeric(df["neerslag"], errors="coerce")
-        df = df.dropna().sort_values("time")
-    return df
+        return pd.DataFrame(columns=["time", "neerslag"])
 
-# ---------- ABBA noneq ----------
-def waterhoogte_to_debiet_noneq(df_h: pd.DataFrame, A_peil: float, B_peil: float, opp: float) -> pd.DataFrame:
-    """Netto debiet (m³/uur) uit waterhoogte. Positief = instroom."""
-    if df_h is None or df_h.empty:
-        return pd.DataFrame(columns=["time","debiet","debiet_in","debiet_uit"])
-    d = df_h.sort_values("time").copy()
-    d["clip"] = d["value"].clip(lower=B_peil, upper=A_peil)
-    d["dt"] = pd.to_datetime(d["time"], utc=True).diff().dt.total_seconds()
-    d = d[d["dt"] > 0].copy()
-    d["gradient"] = d["clip"].diff() / d["dt"]
-    d["debiet"] = d["gradient"] * 1.0 * float(opp) * 3600.0  # s_u = 1.0
-    d = d.dropna(subset=["debiet"])
-    d["debiet_in"]  = np.where(d["debiet"] > 0, d["debiet"], np.nan)
-    d["debiet_uit"] = np.where(d["debiet"] < 0, d["debiet"], np.nan)
-    return d[["time","debiet","debiet_in","debiet_uit"]]
+    if df.empty:
+        return df
+    df["time"] = pd.to_datetime(df["time"], utc=True, errors="coerce")
+    df["neerslag"] = pd.to_numeric(df["neerslag"], errors="coerce")
+    return df.dropna().sort_values("time").reset_index(drop=True)
 
-def bedrijf_from_status(df_status: pd.DataFrame, label: str, *, bit_index: int) -> pd.DataFrame:
-    """Vectorized 0/1 uit status: bitmask (NumPy right_shift) op vast bit_index."""
-    if df_status is None or df_status.empty:
-        return pd.DataFrame(columns=["time", f"bedrijf_{label}"])
-    d = df_status.copy()
-    d["time"] = pd.to_datetime(d["time"], utc=True)
-    s = pd.to_numeric(d["value"], errors="coerce").fillna(0).astype(np.int64)
-    shifted = np.right_shift(s.to_numpy(), int(bit_index))
-    onoff = pd.Series((shifted & 1), index=d.index, dtype="int64").astype(float)
-    d[f"bedrijf_{label}"] = onoff.round(0)
-    d = d.dropna(subset=[f"bedrijf_{label}"]).drop_duplicates("time", keep="last")
-    return d[["time", f"bedrijf_{label}"]].sort_values("time")
 
-def abba_berekenen_noneq(df_h, df_p1, df_p2, A_peil, B_peil, opp,
-                         start_utc, end_utc, *,
-                         bit_index_p1: int, bit_index_p2: int) -> pd.DataFrame:
-    d = waterhoogte_to_debiet_noneq(df_h, A_peil, B_peil, opp)
-    if d.empty:
-        return d
-    d = d[(d["time"] >= start_utc) & (d["time"] <= end_utc)].copy()
-    if d.empty:
-        return d
-
-    p1 = bedrijf_from_status(df_p1, "P1", bit_index=bit_index_p1)
-    p2 = bedrijf_from_status(df_p2, "P2", bit_index=bit_index_p2) if df_p2 is not None and not df_p2.empty else pd.DataFrame()
-
-    d = d.sort_values("time")
-    if not p1.empty:
-        d = pd.merge_asof(d, p1.sort_values("time"), on="time", direction="backward")
-    else:
-        d["bedrijf_P1"] = 0.0
-    if not p2.empty:
-        d = pd.merge_asof(d, p2.sort_values("time"), on="time", direction="backward")
-    else:
-        d["bedrijf_P2"] = 0.0
-
-    d["bedrijf_P1"] = d["bedrijf_P1"].fillna(0.0).round(0)
-    d["bedrijf_P2"] = d["bedrijf_P2"].fillna(0.0).round(0)
-
-    # v7.2-gedrag: pompdebiet = status × netto debiet, maar alleen bij uitstroom (debiet < 0)
-    d["debiet_pomp_P1"] = np.where(d["debiet"] < 0, d["bedrijf_P1"] * d["debiet"], 0.0)
-    d["debiet_pomp_P2"] = np.where(d["debiet"] < 0, d["bedrijf_P2"] * d["debiet"], 0.0)
-
-    return d
-
-# ---------- Sidebar: auth + selectie + periode ----------
-with st.sidebar:
-    st.header("Authenticatie & locatie")
-
-    # ✅ Defensief: None -> "" zodat .strip() nooit crasht
-    prev_token = st.session_state.get("__lizard_token__", "")
-    token_input = st.text_input("API key (verplicht)", value=prev_token or "", type="password")
-    token = (token_input or "").strip()
-    st.session_state["__lizard_token__"] = token or None
-
-    # prev_prefix = st.session_state.get("__abba_prefix__", "212_1")
-    # prefix_input = st.text_input("Locatieprefix", value=prev_prefix or "212_1")
-    # CODE_PREFIX = (prefix_input or "212_1").strip()
-    # st.session_state["__abba_prefix__"] = CODE_PREFIX
-
-    if not token:
-        st.error("Voer een geldige API key in om verder te gaan.")
-        st.stop()
-
-    st.header("Gemaal kiezen")
-    pumps = list_pumpstations()
-    by = st.radio("Selecteer op", ["code", "naam"], index=0, horizontal=True)
-    if pumps.empty:
-        st.warning("Geen gemalen gevonden (Almere/Urk). Voer desnoods handmatig een prefix in.")
-        prefix_input = st.text_input("Locatieprefix (fallback)", value=str(st.session_state.get("__abba_prefix__", "115_8") or "115_8"))
-        CODE_PREFIX = (prefix_input or "115_8").strip()
-    else:
-        opts = pumps["label_code"].tolist() if by == "code" else pumps["label_name"].tolist()
-        default_idx = int(0 if not opts else 0)
-        sel = st.selectbox("Gemaal", opts, index=default_idx)
-        row = pumps.iloc[opts.index(sel)]
-        # Neem de pumpstation code als prefix (zoals 115_8 etc.)
-        CODE_PREFIX = row["code"]
-    st.session_state["__abba_prefix__"] = CODE_PREFIX
-
-    st.header("Periode")
-    today_local = pd.Timestamp.now(tz=EU_TZ).floor("D")
-    default_start = today_local - pd.Timedelta(days=3)
-    start_date = st.date_input("Startdatum", value=default_start.date())
-    end_date   = st.date_input("Einddatum",   value=today_local.date())
-    start_utc = pd.Timestamp(start_date, tz=EU_TZ).tz_convert("UTC").floor("D")
-    end_utc   = (pd.Timestamp(end_date, tz=EU_TZ) + pd.Timedelta(days=1) - pd.Timedelta(seconds=1)).tz_convert("UTC")
-
-# st.write(f"**Prefix:** `{CODE_PREFIX}`")
-
-# ---------- Header met logo's ----------
-left, mid, right = st.columns([1,4,1])
-with left:
-    # Placeholder-logo's; vervang door echte URLs
-    st.image("https://www.almere.nl/_assets/f20fb53eac3716ad4f374a5272077327/Images/logo-almere-turquoise.svg", caption="Almere", use_container_width=True)
-with mid:
-    st.title(f"ABBA-berekening voor gemaal {CODE_PREFIX}")
-    st.caption("voer de ABBA-berekening per gemaal uit voor je eigen gekozen periode. Vergelijk de data en exporteer eventueel.")
-with right:
-    st.image("https://nelen-schuurmans.nl/uploads/Lizard-header-case-1.jpg", caption="Lizard", use_container_width=True)
-
-# ---------- Tijdserieslijst + slimme defaults ----------
-with st.spinner("Tijdseries ophalen…"):
-    ts_all = list_timeseries_for_prefix(CODE_PREFIX)
-if ts_all.empty:
-    st.warning(f"Geen tijdseries gevonden voor {CODE_PREFIX}.")
-    st.stop()
-
-def _match_any(s, needles): return any(n in (s or "").lower() for n in needles)
-
-is_water = ts_all["param"].apply(lambda p: _match_any(p, ["waterhoogte","waterstand","nap"])) \
-           | ts_all["label"].apply(lambda p: _match_any(p, ["waterhoogte","waterstand","nap"]))
-water_df = ts_all[is_water].copy()
-water_df = pd.concat([water_df[water_df["location"].str.contains("LT5", case=False, na=False)],
-                      water_df[~water_df["location"].str.contains("LT5", case=False, na=False)]])
-
-is_status = ts_all["param"].apply(lambda p: _match_any(p, ["pompstatus","status"])) \
-            | ts_all["label"].apply(lambda p: _match_any(p, ["pompstatus","status"]))
-p1_df = ts_all[is_status].copy()
-p1_df = pd.concat([p1_df[p1_df["location"].str.contains("P1", case=False, na=False)],
-                   p1_df[~p1_df["location"].str.contains("P1", case=False, na=False)]])
-p2_df = ts_all[is_status].copy()
-p2_df = pd.concat([p2_df[p2_df["location"].str.contains("P2", case=False, na=False)],
-                   p2_df[~p2_df["location"].str.contains("P2", case=False, na=False)]])
-
-if water_df.empty: water_df = ts_all.copy()
-if p1_df.empty:    p1_df = ts_all.copy()
-if p2_df.empty:    p2_df = ts_all.copy()
-
-def _first_pos(mask: pd.Series) -> int | None:
-    if mask is None or mask.empty or not mask.any():
-        return None
-    first_label = mask[mask].index[0]
-    pos_arr = mask.index.get_indexer([first_label])
-    return int(pos_arr[0]) if len(pos_arr) and pos_arr[0] >= 0 else None
-
-# Waterhoogte
-water_opts = ["— kies —"] + water_df["nice"].tolist()
-default_water_idx = 1 if len(water_opts) > 1 else 0
-if not water_df.empty:
-    lt5_mask = water_df["location"].str.contains("LT5", case=False, na=False)
-    pos = _first_pos(lt5_mask)
-    if pos is not None:
-        default_water_idx = 1 + pos
-default_water_idx = int(max(0, min(default_water_idx, len(water_opts) - 1)))
-sel_water = st.selectbox("Waterhoogte (LT5)", water_opts, index=default_water_idx)
-
-# P1
-p1_opts = ["— kies —"] + p1_df["nice"].tolist()
-if p1_df.empty:
-    default_p1_idx = 0
-else:
-    p1_mask = p1_df["location"].str.contains("P1", case=False, na=False)
-    pos = _first_pos(p1_mask)
-    default_p1_idx = 1 + pos if pos is not None else 1
-default_p1_idx = int(max(0, min(default_p1_idx, len(p1_opts) - 1)))
-sel_p1 = st.selectbox("Pompstatus P1", p1_opts, index=default_p1_idx)
-
-# P2 (optioneel)
-p2_opts = ["— geen —"] + p2_df["nice"].tolist()
-default_p2_idx = 0
-if not p2_df.empty:
-    p2_mask = p2_df["location"].str.contains("P2", case=False, na=False)
-    pos = _first_pos(p2_mask)
-    if pos is not None:
-        default_p2_idx = 1 + pos
-default_p2_idx = int(max(0, min(default_p2_idx, len(p2_opts) - 1)))
-sel_p2 = st.selectbox("Pompstatus P2 (optioneel)", p2_opts, index=default_p2_idx)
-
-if sel_water.startswith("—") or sel_p1.startswith("—"):
-    st.info("Kies minstens Waterhoogte en Pompstatus P1.")
-    st.stop()
-
-row_w = water_df.loc[water_df["nice"] == sel_water].iloc[0]
-uuid_water = row_w["uuid"]; loc_uuid_water = row_w.get("location_uuid", "")
-
-uuid_p1 = p1_df.loc[p1_df["nice"] == sel_p1, "uuid"].iloc[0]
-uuid_p2 = p2_df.loc[p2_df["nice"] == sel_p2, "uuid"].iloc[0] if sel_p2 != "— geen —" and (p2_df["nice"]==sel_p2).any() else None
-
-# ---------- Inputdata ophalen ----------
-with st.spinner("Inputdata ophalen…"):
-    df_h  = fetch_events(uuid_water, start_utc.isoformat(), end_utc.isoformat())
-    df_p1 = fetch_events(uuid_p1,    start_utc.isoformat(), end_utc.isoformat())
-    df_p2 = fetch_events(uuid_p2,    start_utc.isoformat(), end_utc.isoformat()) if uuid_p2 else pd.DataFrame()
-
-# ---------- Metadata A/B/opp ----------
-extra = get_lt5_metadata(CODE_PREFIX)
-
-def _as_float(x, default=0.0):
+# -----------------------------------------------------------------------------
+# Berekening
+# -----------------------------------------------------------------------------
+def as_float(value: Any, default: float = 0.0) -> float:
     try:
-        return float(str(x).replace(",", "."))
+        return float(str(value).replace(",", "."))
     except Exception:
         return default
 
-st.subheader("ABBA-parameters (LT5)")
-col1, col2, col3 = st.columns(3)
 
-with col1:
-    A_peil = st.number_input(
-        "A-peil (max) [m NAP]",
-        value=_as_float(extra.get("meetniveau_abba_a"), -6.10),
-        step=0.01,
-        format="%.2f",
-    )
+def to_local(series: pd.Series) -> pd.Series:
+    return pd.to_datetime(series, utc=True).dt.tz_convert(EU_TZ)
 
-with col2:
-    B_peil = st.number_input(
-        "B-peil (min) [m NAP]",
-        value=_as_float(extra.get("meetniveau_abba_b"), -6.20),
-        step=0.01,
-        format="%.2f",
-    )
 
-with col3:
-    opp = st.number_input(
-        "Oppervlakte [m²]",
-        value=_as_float(extra.get("oppervlakte"), 0.0),
-        min_value=0.0,
-        step=0.001,
-        format="%.3f",
-    )
-# ---------- ABBA-berekening (bit 9 / 9) ----------
-BIT_INDEX_P1 = 9
-BIT_INDEX_P2 = 9
-with st.spinner("ABBA-debieten (noneq) berekenen…"):
-    df_out = abba_berekenen_noneq(
-        df_h=df_h, df_p1=df_p1, df_p2=df_p2 if not df_p2.empty else None,
-        A_peil=A_peil, B_peil=B_peil, opp=opp,
-        start_utc=start_utc, end_utc=end_utc,
-        bit_index_p1=int(BIT_INDEX_P1), bit_index_p2=int(BIT_INDEX_P2),
-    )
+def period_from_datetimes(start_date: date, start_time: time, end_date: date, end_time: time) -> Period:
+    start_local = pd.Timestamp(datetime.combine(start_date, start_time), tz=EU_TZ)
+    end_local = pd.Timestamp(datetime.combine(end_date, end_time), tz=EU_TZ)
+    return Period(start_utc=start_local.tz_convert("UTC"), end_utc=end_local.tz_convert("UTC"))
 
-if df_out.empty:
-    st.warning("Geen resultaten (controleer inputreeksen, periode of metadata).")
-    st.stop()
 
-# ---------- Neerslag (precip_cum) ----------
-precip_cum = None
-try:
-    loc_detail = get_location_detail(loc_uuid_water) if loc_uuid_water else {}
-    geom = (loc_detail.get("geometry") or {}).get("coordinates") if isinstance(loc_detail.get("geometry"), dict) else None
-    if isinstance(geom, (list, tuple)) and len(geom) >= 2:
-        lon, lat = float(geom[0]), float(geom[1])
-        pr = fetch_precip_raster(lat, lon, start_utc.isoformat(), end_utc.isoformat(), interval="5m")
-        if not pr.empty:
-            pr["time_local"] = _to_local(pr["time"])
-            pr["dag"] = pr["time_local"].dt.date
-            pr["neerslag_cum_dag"] = pr.groupby("dag")["neerslag"].cumsum()
-            precip_cum = pr.drop(columns=["dag"])
-except Exception:
-    precip_cum = None
+def set_last_week_period() -> None:
+    now = pd.Timestamp.now(tz=EU_TZ).floor("min")
+    start = now - pd.Timedelta(days=7)
+    st.session_state["__abba_start_date__"] = start.date()
+    st.session_state["__abba_start_time__"] = start.time().replace(second=0, microsecond=0)
+    st.session_state["__abba_end_date__"] = now.date()
+    st.session_state["__abba_end_time__"] = now.time().replace(second=0, microsecond=0)
 
-# ---------- Result voor plot ----------
-plot_df = df_out.copy()
-plot_df["time_local"] = _to_local(plot_df["time"])
-# pompreeksen positief tekenen (alleen visual)
-plot_df["debiet_pomp_P1_pos"] = -1.0 * plot_df.get("debiet_pomp_P1", pd.Series(index=plot_df.index, dtype=float)).fillna(0.0)
-plot_df["debiet_pomp_P2_pos"] = -1.0 * plot_df.get("debiet_pomp_P2", pd.Series(index=plot_df.index, dtype=float)).fillna(0.0)
 
-# ---------- KPI's: draaiuren, schakelingen, debiet/draaiuren ----------
-def _kpi_runtime_switches_and_ratio(df: pd.DataFrame, bedrijf_col: str, pump_col: str) -> Tuple[float,int,float]:
-    """Return (draaiuren, schakelingen, debiet/draaiuren). debiet/draaiuren = totaal volume / draaiuren."""
-    if df.empty or bedrijf_col not in df or "time" not in df or pump_col not in df:
-        return 0.0, 0, 0.0
-    d = df[["time", bedrijf_col, pump_col]].copy()
-    d = d.sort_values("time")
-    t = pd.to_datetime(d["time"], utc=True)
-    dt = t.diff().dt.total_seconds().fillna(0.0)  # s
-    # draaiuren: som( bedrijf * dt ) / 3600
-    bedrijf = pd.to_numeric(d[bedrijf_col], errors="coerce").fillna(0.0)
-    runtime_h = float((bedrijf * dt).sum() / 3600.0)
-    # schakelingen: count van 0->1 overgangen
-    # NB: rond bedrijf naar 0/1, dan diff>0 is een aan overgang
-    b01 = bedrijf.round(0).astype(int)
-    switches = int(((b01.diff().fillna(0) > 0).sum()))
-    # totaal verpompt volume (m3): integraal van debiet_pomp (negatief) over tijd
-    q = pd.to_numeric(d[pump_col], errors="coerce").fillna(0.0)  # m3/h (negatief bij uitstroom)
-    volume_m3 = float((-1.0 * (q * dt / 3600.0)).sum())  # positief volume
-    ratio = float(volume_m3 / runtime_h) if runtime_h > 0 else 0.0  # m3/uur
-    return runtime_h, switches, ratio
+def queue_period_update(start: pd.Timestamp, end: pd.Timestamp, message: str | None = None) -> None:
+    """Apply a new period on the next Streamlit run, before date/time widgets are created."""
+    if start.tzinfo is None:
+        start = start.tz_localize(EU_TZ)
+    else:
+        start = start.tz_convert(EU_TZ)
+    if end.tzinfo is None:
+        end = end.tz_localize(EU_TZ)
+    else:
+        end = end.tz_convert(EU_TZ)
+    st.session_state["__abba_pending_period__"] = (start.floor("min"), end.ceil("min"))
+    if message:
+        st.session_state["__abba_period_toast__"] = message
+    st.rerun()
 
-p1_hours, p1_sw, p1_ratio = _kpi_runtime_switches_and_ratio(df_out, "bedrijf_P1", "debiet_pomp_P1")
-p2_hours, p2_sw, p2_ratio = _kpi_runtime_switches_and_ratio(df_out, "bedrijf_P2", "debiet_pomp_P2")
 
-# Toon als 3 boxen (totaal over beide pompen)
-tot_hours = p1_hours + p2_hours
-tot_sw    = p1_sw + p2_sw
-# ratio als gewogen gemiddelde op volume? We nemen volume totaal / uren totaal:
-# Hiervan reeds in helper: volume per pomp / uren pomp; nu voor totaal:
-def _total_ratio(df: pd.DataFrame) -> float:
+def ensure_period_state() -> None:
+    pending_period = st.session_state.pop("__abba_pending_period__", None)
+    if pending_period is not None:
+        start, end = pending_period
+        st.session_state["__abba_start_date__"] = start.date()
+        st.session_state["__abba_start_time__"] = start.time().replace(second=0, microsecond=0)
+        st.session_state["__abba_end_date__"] = end.date()
+        st.session_state["__abba_end_time__"] = end.time().replace(second=0, microsecond=0)
+        return
+
+    if any(key not in st.session_state for key in ["__abba_start_date__", "__abba_start_time__", "__abba_end_date__", "__abba_end_time__"]):
+        set_last_week_period()
+
+
+def waterhoogte_to_debiet_noneq(df_h: pd.DataFrame, a_peil: float, b_peil: float, opp: float) -> pd.DataFrame:
+    """Bereken netto debiet uit peilverandering, nat oppervlak en werkelijk meetinterval."""
+    if df_h.empty:
+        return pd.DataFrame(columns=["time", "debiet", "debiet_in", "debiet_uit", "dt_s", "within_abba"])
+
+    df = df_h.sort_values("time").copy()
+    df["clip"] = df["value"].clip(lower=b_peil, upper=a_peil)
+    df["dt_s"] = df["time"].diff().dt.total_seconds()
+    in_range = df["value"].between(b_peil, a_peil)
+    df["within_abba"] = in_range & in_range.shift(1, fill_value=False)
+    df["gradient"] = df["clip"].diff() / df["dt_s"]
+    df = df[df["dt_s"] > 0].copy()
+    df["debiet"] = df["gradient"] * float(opp) * 3600.0  # m³/uur; positief = vulling/instroom, negatief = netto lediging
+    df = df.dropna(subset=["debiet"])
+    df["debiet_in"] = np.where(df["debiet"] > 0, df["debiet"], np.nan)
+    df["debiet_uit"] = np.where(df["debiet"] < 0, df["debiet"], np.nan)
+    return df[["time", "debiet", "debiet_in", "debiet_uit", "dt_s", "within_abba"]]
+
+
+def estimate_vuldebiet_nearest_two(df: pd.DataFrame) -> pd.Series:
+    """
+    Schat het vuldebiet op elk rekentijdstip uit de twee dichtstbijzijnde
+    positieve debietpunten.
+
+    De afgeleide uit de waterhoogte is een netto debiet:
+      positief: vulling / aanvoer
+      negatief: netto lediging = vulling - pompdebiet
+
+    Bij lediging moet voor het pompdebiet daarom het vuldebiet weer worden
+    opgeteld: pompdebiet = vuldebiet - netto_debiet. Intern houden we
+    pompdebiet negatief aan, dus: netto_debiet - vuldebiet.
+    """
+    if df.empty or "debiet_in" not in df:
+        return pd.Series(dtype=float)
+
+    inflow = df.loc[df["debiet_in"].notna() & (df["debiet_in"] > 0), ["time", "debiet_in"]].copy()
+    if inflow.empty:
+        return pd.Series(0.0, index=df.index, dtype=float)
+
+    inflow = inflow.sort_values("time")
+    source_t = inflow["time"].astype("int64").to_numpy(dtype=np.int64)
+    source_q = inflow["debiet_in"].to_numpy(dtype=float)
+    target_t = df["time"].astype("int64").to_numpy(dtype=np.int64)
+
+    estimates: list[float] = []
+    for t in target_t:
+        pos = int(np.searchsorted(source_t, t))
+        # Neem wat buren rond de invoegpositie en kies daaruit de twee dichtstbijzijnde.
+        candidate_idx = range(max(0, pos - 3), min(len(source_t), pos + 3))
+        candidates = sorted(((abs(int(source_t[i]) - int(t)), i) for i in candidate_idx), key=lambda x: x[0])[:2]
+
+        if not candidates:
+            estimates.append(0.0)
+        elif candidates[0][0] == 0:
+            estimates.append(float(source_q[candidates[0][1]]))
+        elif len(candidates) == 1:
+            estimates.append(float(source_q[candidates[0][1]]))
+        else:
+            d1, i1 = candidates[0]
+            d2, i2 = candidates[1]
+            w1 = 1.0 / max(float(d1), 1.0)
+            w2 = 1.0 / max(float(d2), 1.0)
+            estimates.append(float((source_q[i1] * w1 + source_q[i2] * w2) / (w1 + w2)))
+
+    return pd.Series(estimates, index=df.index, dtype=float)
+
+
+def bedrijf_from_status(df_status: pd.DataFrame, label: str, bit_index: int) -> pd.DataFrame:
+    col = f"bedrijf_{label}"
+    if df_status.empty:
+        return pd.DataFrame(columns=["time", col])
+
+    df = df_status.copy()
+    status = pd.to_numeric(df["value"], errors="coerce").fillna(0).astype(np.int64)
+    df[col] = (np.right_shift(status.to_numpy(), int(bit_index)) & 1).astype(float)
+    return df[["time", col]].drop_duplicates("time", keep="last").sort_values("time")
+
+
+def abba_berekenen_noneq(
+    df_h: pd.DataFrame,
+    df_p1: pd.DataFrame,
+    df_p2: pd.DataFrame,
+    a_peil: float,
+    b_peil: float,
+    opp: float,
+    period: Period,
+) -> pd.DataFrame:
+    """Koppel pompstatus aan netto debiet en corrigeer lediging voor geschatte aanvoer."""
+    df = waterhoogte_to_debiet_noneq(df_h, a_peil, b_peil, opp)
+    df = df[(df["time"] >= period.start_utc) & (df["time"] <= period.end_utc)].sort_values("time")
     if df.empty:
-        return 0.0
-    d = df.copy().sort_values("time")
-    t = pd.to_datetime(d["time"], utc=True)
-    dt = t.diff().dt.total_seconds().fillna(0.0)
-    q_tot = (d.get("debiet_pomp_P1", 0.0).fillna(0.0) + d.get("debiet_pomp_P2", 0.0).fillna(0.0))
-    # volume positief
-    volume_tot = float((-1.0 * (q_tot * dt / 3600.0)).sum())
-    # draaiuren totaal = som(bedrijf_P1 + bedrijf_P2 > 0 ?) of som beide afzonderlijk?
-    # Jij vroeg "totaal draaiuren (pomp1 + pomp2 opgeteld)" -> som van individuele draaiuren
-    hours_tot = tot_hours
-    return float(volume_tot / hours_tot) if hours_tot > 0 else 0.0
+        return df
 
-ratio_tot = _total_ratio(df_out)
+    for source, label, bit_index in [(df_p1, "P1", BIT_INDEX_P1), (df_p2, "P2", BIT_INDEX_P2)]:
+        status = bedrijf_from_status(source, label, bit_index)
+        col = f"bedrijf_{label}"
+        if status.empty:
+            df[col] = 0.0
+        else:
+            df = pd.merge_asof(df, status, on="time", direction="backward")
+            df[col] = df[col].fillna(0.0).round(0)
 
-st.markdown("---")
-c1, c2, c3 = st.columns(3)
-with c1:
-    st.markdown(
-        f"""
-        <div style="border:1px solid #DDD;border-radius:14px;padding:16px;text-align:center;background:#F8FAFF">
-            <div style="font-size:13px;color:#666">Totaal draaiuren (P1+P2)</div>
-            <div style="font-size:28px;color:#696;font-weight:700;margin-top:6px">{tot_hours:.2f} uur</div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-with c2:
-    st.markdown(
-        f"""
-        <div style="border:1px solid #DDD;border-radius:14px;padding:16px;text-align:center;background:#F8FAFF">
-            <div style="font-size:13px;color:#666">Totaal schakelingen (P1+P2)</div>
-            <div style="font-size:28px;color:#696;font-weight:700;margin-top:6px">{tot_sw:d}</div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-with c3:
-    st.markdown(
-        f"""
-        <div style="border:1px solid #DDD;border-radius:14px;padding:16px;text-align:center;background:#F8FAFF">
-            <div style="font-size:13px;color:#666">Debiet / draaiuren (gemiddeld)</div>
-            <div style="font-size:28px;color:#696;font-weight:700;margin-top:6px">{ratio_tot:.1f} m³/uur</div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-st.markdown("---")
+    # Schat het actuele vuldebiet uit de twee dichtstbijzijnde positieve
+    # vulpunten. Bij netto lediging geldt:
+    #   netto_debiet = vuldebiet - pompdebiet
+    # dus intern negatief pompdebiet = netto_debiet - vuldebiet.
+    df["vuldebiet_schatting"] = estimate_vuldebiet_nearest_two(df)
+    lediging = df["debiet"] < 0
+    gecorrigeerd_pompdebiet = df["debiet"] - df["vuldebiet_schatting"]
 
-# ---------- Sidebar: drempels (clip alléén de debiet-lijn) ----------
-with st.sidebar:
-    st.header("Grafiek-drempels")
-    apply_clip = st.checkbox("Drempel-filter voor debietlijn toepassen", value=False)
+    # Pompdebiet alleen bij lediging en alleen als de betreffende pomp draait.
+    # Intern negatief, visualisatie later positief.
+    df["debiet_pomp_P1"] = np.where(lediging, df["bedrijf_P1"] * gecorrigeerd_pompdebiet, 0.0)
+    df["debiet_pomp_P2"] = np.where(lediging, df["bedrijf_P2"] * gecorrigeerd_pompdebiet, 0.0)
+    return df.reset_index(drop=True)
 
-    base_series = plot_df["debiet_in"].dropna() if "debiet_in" in plot_df else pd.Series([], dtype=float)
-    if base_series.empty and "debiet" in plot_df.columns:
-        base_series = plot_df["debiet"].dropna()
-    if base_series.empty:
-        base_series = pd.Series([-100, 100], dtype=float)
 
-    p_lo = float(base_series.quantile(0.05)); p_hi = float(base_series.quantile(0.95))
-    d_lo = st.number_input("Debietlijn min (m³/uur)", value=round(p_lo, 2))
-    d_hi = st.number_input("Debietlijn max (m³/uur)", value=round(p_hi, 2))
+def calculate_kpis(df: pd.DataFrame) -> dict[str, float | int]:
+    """Integreer de bestaande ABBA-pompwaarden en tel starts per pomp."""
+    if df.empty:
+        return {
+            "p1_hours": 0.0,
+            "p1_switches": 0,
+            "p1_ratio": 0.0,
+            "p2_hours": 0.0,
+            "p2_switches": 0,
+            "p2_ratio": 0.0,
+            "total_hours": 0.0,
+            "total_switches": 0,
+            "total_ratio": 0.0,
+        }
 
-    if apply_clip:
-        if "debiet_in" in plot_df.columns:
-            plot_df["debiet_in"] = plot_df["debiet_in"].clip(lower=d_lo, upper=d_hi)
-        if "debiet" in plot_df.columns:
-            plot_df["debiet"] = plot_df["debiet"].clip(lower=d_lo, upper=d_hi)
+    work = df.sort_values("time").copy()
+    dt_h = work["time"].diff().dt.total_seconds().fillna(0.0) / 3600.0
 
-# ---------- Plotfuncties ----------
-def plot_bedrijf(df: pd.DataFrame, height: int = 240) -> alt.Chart:
-    want = {"bedrijf_p1", "bedrijf_p2"}
-    cols = [c for c in df.columns if c.lower() in want]
-    if not cols:
-        return alt.Chart(pd.DataFrame({"time_local": [], "waarde": []})).mark_line().properties(height=height)
-    b = df[["time"] + cols].copy()
-    for c in cols:
-        b[c] = pd.to_numeric(b[c], errors="coerce").fillna(0.0).round(0)
+    def per_pump(label: str) -> tuple[float, int, float, float]:
+        status = pd.to_numeric(work[f"bedrijf_{label}"], errors="coerce").fillna(0.0).round(0)
+        q = pd.to_numeric(work[f"debiet_pomp_{label}"], errors="coerce").fillna(0.0)
+        hours = float((status * dt_h).sum())
+        switches = int((status.diff().fillna(0) > 0).sum())
+        volume = float((-q * dt_h).sum())
+        ratio = volume / hours if hours > 0 else 0.0
+        return hours, switches, ratio, volume
 
-    SCALE = 1000.0  # alleen visual
-    for c in cols:
-        b[c] = b[c] * SCALE
+    p1_hours, p1_switches, p1_ratio, p1_volume = per_pump("P1")
+    p2_hours, p2_switches, p2_ratio, p2_volume = per_pump("P2")
+    total_hours = p1_hours + p2_hours
+    total_volume = p1_volume + p2_volume
 
-    b["time_local"] = _to_local(b["time"])
-    long = b.melt("time_local", var_name="serie", value_name="waarde")
-    return (
-        alt.Chart(long)
-        .mark_line(interpolate="step-after")
-        .encode(
-            x=alt.X("time_local:T", title="Tijd"),
-            y=alt.Y("waarde:Q", title="Bedrijf (0/1) ×1000", scale=alt.Scale(domain=[-0.05, 1.05])),
-            color=alt.Color("serie:N", legend=alt.Legend(orient="right", title="Bedrijf")),
-            tooltip=["time_local:T", "serie:N", alt.Tooltip("waarde:Q", title="waarde (×1000)")],
+    return {
+        "p1_hours": p1_hours,
+        "p1_switches": p1_switches,
+        "p1_ratio": p1_ratio,
+        "p2_hours": p2_hours,
+        "p2_switches": p2_switches,
+        "p2_ratio": p2_ratio,
+        "total_hours": total_hours,
+        "total_switches": p1_switches + p2_switches,
+        "total_ratio": total_volume / total_hours if total_hours > 0 else 0.0,
+    }
+
+
+def prepare_plot_data(df_out: pd.DataFrame, precip: pd.DataFrame | None) -> tuple[pd.DataFrame, pd.DataFrame | None]:
+    plot_df = df_out.copy()
+    plot_df["time_local"] = to_local(plot_df["time"])
+    plot_df["debiet_pomp_P1_pos"] = -plot_df["debiet_pomp_P1"].fillna(0.0)
+    plot_df["debiet_pomp_P2_pos"] = -plot_df["debiet_pomp_P2"].fillna(0.0)
+
+    if precip is None or precip.empty:
+        return plot_df, None
+
+    pr = precip.copy()
+    pr["time_local"] = to_local(pr["time"])
+    pr["dag"] = pr["time_local"].dt.date
+    pr["neerslag_cum_dag"] = pr.groupby("dag")["neerslag"].cumsum()
+    return plot_df, pr.drop(columns=["dag"])
+
+
+def apply_debiet_clip_for_plot(plot_df: pd.DataFrame, d_lo: float, d_hi: float) -> pd.DataFrame:
+    """Clip alleen de zichtbare debietreeksen in de grafiek/export_plot.
+
+    De rekenoutput en KPI's blijven bewust ongeclipt. Intern is pompdebiet
+    negatief, maar in de grafiek tonen we pompdebieten positief. Daarom moet
+    clippen plaatsvinden ná het aanmaken van de positieve plotkolommen.
+    """
+    clipped = plot_df.copy()
+    cols = ["debiet_in", "debiet_pomp_P1_pos", "debiet_pomp_P2_pos", "vuldebiet_schatting"]
+    for col in cols:
+        if col in clipped.columns:
+            clipped[col] = pd.to_numeric(clipped[col], errors="coerce").clip(lower=d_lo, upper=d_hi)
+    return clipped
+
+
+# -----------------------------------------------------------------------------
+# Selectie helpers
+# -----------------------------------------------------------------------------
+def contains_any(text: str, words: list[str]) -> bool:
+    low = str(text or "").lower()
+    return any(word in low for word in words)
+
+
+def preferred_timeseries(df: pd.DataFrame, kind: str) -> pd.DataFrame:
+    if df.empty:
+        return df
+
+    if kind == "water":
+        mask = df["param"].apply(lambda x: contains_any(x, ["waterhoogte", "waterstand", "nap"])) | df["label"].apply(
+            lambda x: contains_any(x, ["waterhoogte", "waterstand", "nap"])
         )
-        .properties(height=height)
-    )
-
-def plot_debiet(df: pd.DataFrame, height: int = 240) -> alt.Chart:
-    cols = ["time_local", "debiet_in", "debiet", "debiet_pomp_P1_pos", "debiet_pomp_P2_pos"]
-    cols = [c for c in cols if c in df.columns]
-    d = df[cols].copy()
-
-    parts = []
-    line_src = d[["time_local", "debiet_in"]].dropna() if "debiet_in" in d.columns else pd.DataFrame()
-    line_label = "debiet_in"
-    if line_src.empty and "debiet" in d.columns:
-        line_src = d[["time_local", "debiet"]].dropna().rename(columns={"debiet": "debiet_in"})
-        line_label = "debiet"
-    if not line_src.empty:
-        parts.append(line_src.rename(columns={"debiet_in": "waarde"}).assign(serie=line_label))
-
-    if "debiet_pomp_P1_pos" in d.columns:
-        parts.append(d[["time_local", "debiet_pomp_P1_pos"]].dropna().rename(columns={"debiet_pomp_P1_pos":"waarde"}).assign(serie="pomp1"))
-    if "debiet_pomp_P2_pos" in d.columns:
-        parts.append(d[["time_local", "debiet_pomp_P2_pos"]].dropna().rename(columns={"debiet_pomp_P2_pos":"waarde"}).assign(serie="pomp2"))
-
-    long = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame({"time_local": [], "waarde": [], "serie": []})
-    allowed = {line_label, "pomp1", "pomp2"}
-    long = long[long["serie"].isin(allowed)]
-
-    line = (
-        alt.Chart(long[long["serie"] == line_label])
-        .mark_line()
-        .encode(
-            x=alt.X("time_local:T", title="Tijd"),
-            y=alt.Y("waarde:Q", title="Debiet (m³/uur)"),
-            color=alt.Color("serie:N", legend=alt.Legend(orient="right", title="Reeks")),
-            tooltip=["time_local:T", "serie:N", "waarde:Q"],
+        preferred = df[mask].copy()
+        location_hint = "LT5"
+    else:
+        mask = df["param"].apply(lambda x: contains_any(x, ["pompstatus", "status"])) | df["label"].apply(
+            lambda x: contains_any(x, ["pompstatus", "status"])
         )
-        .properties(height=height)
+        preferred = df[mask].copy()
+        location_hint = kind.upper()
+
+    if preferred.empty:
+        preferred = df.copy()
+
+    preferred["_rank"] = np.where(preferred["location"].str.contains(location_hint, case=False, na=False), 0, 1)
+    return preferred.sort_values(["_rank", "nice"], key=lambda s: s.str.casefold() if pd.api.types.is_string_dtype(s) else s).drop(columns=["_rank"]).reset_index(drop=True)
+
+
+def select_timeseries(label: str, df: pd.DataFrame, optional: bool = False, select_first_if_available: bool = True, key: str | None = None) -> str | None:
+    empty_label = "— geen —" if optional else "— kies —"
+    options = [empty_label] + (df["nice"].tolist() if not df.empty else [])
+    default = 1 if len(options) > 1 and select_first_if_available else 0
+    selected = st.selectbox(label, options, index=default, key=key)
+    if selected.startswith("—"):
+        return None
+    return str(df.loc[df["nice"] == selected, "uuid"].iloc[0])
+
+
+# -----------------------------------------------------------------------------
+# Grafiek en export
+# -----------------------------------------------------------------------------
+def create_figure(plot_df: pd.DataFrame, precip_df: pd.DataFrame | None, graph_mode: str = "Pan") -> go.Figure:
+    """Maak drie grafieken met gekoppelde tijdassen en standaard pan."""
+    fig = make_subplots(
+        rows=3,
+        cols=1,
+        shared_xaxes=True,
+        vertical_spacing=0.05,
+        subplot_titles=("Pompbedrijf", "Debiet", "Neerslag"),
     )
-    pts = (
-        alt.Chart(long[long["serie"].isin(["pomp1","pomp2"])])
-        .mark_point()
-        .encode(
-            x="time_local:T",
-            y="waarde:Q",
-            color=alt.Color("serie:N", legend=alt.Legend(orient="right", title="Reeks")),
-            tooltip=["time_local:T", "serie:N", "waarde:Q"],
+
+    fig.add_trace(
+        go.Scatter(x=plot_df["time_local"], y=plot_df["bedrijf_P1"], mode="lines", line_shape="hv", name="P1 bedrijf"),
+        row=1,
+        col=1,
+    )
+    fig.add_trace(
+        go.Scatter(x=plot_df["time_local"], y=plot_df["bedrijf_P2"], mode="lines", line_shape="hv", name="P2 bedrijf"),
+        row=1,
+        col=1,
+    )
+    fig.add_trace(
+        go.Scatter(x=plot_df["time_local"], y=plot_df["debiet_in"], mode="lines", name="Instroom uit waterhoogte"),
+        row=2,
+        col=1,
+    )
+    fig.add_trace(
+        go.Scatter(x=plot_df["time_local"], y=plot_df["debiet_pomp_P1_pos"], mode="markers", name="Pompdebiet P1"),
+        row=2,
+        col=1,
+    )
+    fig.add_trace(
+        go.Scatter(x=plot_df["time_local"], y=plot_df["debiet_pomp_P2_pos"], mode="markers", name="Pompdebiet P2"),
+        row=2,
+        col=1,
+    )
+
+    if precip_df is not None and not precip_df.empty:
+        fig.add_trace(
+            go.Scatter(x=precip_df["time_local"], y=precip_df["neerslag_cum_dag"], mode="lines", name="Neerslag cumulatief"),
+            row=3,
+            col=1,
         )
-        .properties(height=height)
+
+    fig.update_yaxes(title_text="Bedrijf", range=[-0.05, 1.05], row=1, col=1)
+    fig.update_yaxes(title_text="m³/uur", row=2, col=1)
+    fig.update_yaxes(title_text="mm/dag", row=3, col=1)
+    fig.update_xaxes(title_text="Tijd", row=3, col=1)
+    dragmode = {"Pan": "pan", "Zoom": "zoom", "Selecteer nieuwe periode": "select"}.get(graph_mode, "pan")
+    fig.update_layout(
+        height=820,
+        hovermode="x unified",
+        dragmode=dragmode,
+        legend={"orientation": "h", "yanchor": "bottom", "y": 1.02, "xanchor": "right", "x": 1},
+        margin={"l": 40, "r": 20, "t": 90, "b": 40},
+        modebar_add=["pan2d", "zoom2d", "select2d", "lasso2d", "resetScale2d"],
     )
-    return line + pts
+    return fig
 
-def plot_neerslag(precip_cum: pd.DataFrame | None, height: int = 240) -> alt.Chart:
-    if precip_cum is None or precip_cum.empty or "time_local" not in precip_cum.columns:
-        return alt.Chart(pd.DataFrame({"time_local": [], "neerslag_cum_dag": []})).mark_line().properties(height=height)
-    d = precip_cum.copy()
-    if "neerslag_cum_dag" not in d.columns and "neerslag" in d.columns:
-        d["dag"] = d["time_local"].dt.date
-        d["neerslag_cum_dag"] = d.groupby("dag")["neerslag"].cumsum()
-        d = d.drop(columns=["dag"])
-    if "neerslag_cum_dag" not in d.columns:
-        return alt.Chart(pd.DataFrame({"time_local": [], "neerslag_cum_dag": []})).mark_line().properties(height=height)
-    return (
-        alt.Chart(d)
-        .mark_line()
-        .encode(
-            x=alt.X("time_local:T", title="Tijd"),
-            y=alt.Y("neerslag_cum_dag:Q", title="Neerslag cumulatief [mm/dag]"),
-            tooltip=["time_local:T",
-                     alt.Tooltip("neerslag_cum_dag:Q", title="cum dag"),
-                     alt.Tooltip("neerslag:Q", title="5-min") if "neerslag" in d.columns else alt.value(None)],
-        )
-        .properties(height=height)
-    )
 
-# ---------- RENDER ----------
-zoom = alt.selection_interval(bind="scales", encodings=["x"])
-c_bedrijf = plot_bedrijf(plot_df, height=260).add_params(zoom)
-c_debiet  = plot_debiet(plot_df,  height=260).add_params(zoom)
-c_rain    = plot_neerslag(precip_cum, height=260).add_params(zoom)
-combo = alt.vconcat(c_bedrijf, c_debiet, c_rain).resolve_scale(x="shared")
-st.altair_chart(combo, use_container_width=True)
-
-# ---------- Export naar Excel ----------
-def export_to_excel(prefix: str,
-                    df_h: pd.DataFrame | None,
-                    df_p1: pd.DataFrame | None,
-                    df_p2: pd.DataFrame | None,
-                    df_out: pd.DataFrame | None,
-                    plot_df: pd.DataFrame | None,
-                    kpis: dict) -> bytes:
-    import io
-    import pandas as pd
-    import numpy as np
-
-    def _safe_df(x: pd.DataFrame | None) -> pd.DataFrame:
-        return x if isinstance(x, pd.DataFrame) and not x.empty else pd.DataFrame()
-
-    def _detz(df: pd.DataFrame) -> pd.DataFrame:
-        """Maak alle datetime-kolommen tz-vrij (naive); werkt ook met datetime64[ns, tz]."""
-        if df is None or df.empty:
-            return pd.DataFrame()
-        d = df.copy()
-        for c in d.columns:
-            s = d[c]
-            # tz-aware datetime64?
-            if is_datetime64tz_dtype(s):
-                d[c] = s.dt.tz_convert("UTC").dt.tz_localize(None)
-            # naive datetime64 -> laten staan
-            elif is_datetime64_any_dtype(s):
-                continue
-            # soms zitten er Timestamp-objects in object-kolommen
-            elif s.dtype == object:
-                try:
-                    s2 = pd.to_datetime(s, utc=True, errors="raise")
-                    if is_datetime64tz_dtype(s2):
-                        d[c] = s2.dt.tz_convert("UTC").dt.tz_localize(None)
-                    elif is_datetime64_any_dtype(s2):
-                        d[c] = s2  # al naive
-                except Exception:
-                    pass
-        return d
-
-    # Prepare frames (tz-vrij)
-    h   = _detz(_safe_df(df_h))
-    p1  = _detz(_safe_df(df_p1))
-    p2  = _detz(_safe_df(df_p2))
-    out = _detz(_safe_df(df_out))
-    pl  = _detz(_safe_df(plot_df))
-
-    # Meta netjes als strings zonder tz
-    def _fmt(ts):
-        try:
-            return pd.to_datetime(ts).tz_convert("Europe/Amsterdam").tz_localize(None)
-        except Exception:
+def detz(df: pd.DataFrame | None) -> pd.DataFrame:
+    if df is None or df.empty:
+        return pd.DataFrame()
+    out = df.copy()
+    for col in out.columns:
+        s = out[col]
+        if isinstance(s.dtype, pd.DatetimeTZDtype):
+            out[col] = s.dt.tz_convert("UTC").dt.tz_localize(None)
+        elif is_datetime64_any_dtype(s):
+            continue
+        elif s.dtype == object:
             try:
-                return pd.to_datetime(ts).tz_localize(None)
+                converted = pd.to_datetime(s, utc=True, errors="raise")
+                out[col] = converted.dt.tz_convert("UTC").dt.tz_localize(None)
             except Exception:
-                return str(ts)
+                pass
+    return out
 
-    meta = pd.DataFrame({
-        "prefix": [prefix],
-        "periode_start": [_fmt(start_utc)],
-        "periode_eind":  [_fmt(end_utc)],
-        "A_peil": [A_peil],
-        "B_peil": [B_peil],
-        "opp_m2": [opp],
-    })
 
-    buf = io.BytesIO()
-    with pd.ExcelWriter(buf, engine="xlsxwriter") as writer:
-        h.to_excel(writer,  index=False, sheet_name="input_waterhoogte")
-        p1.to_excel(writer, index=False, sheet_name="input_status_p1")
-        p2.to_excel(writer, index=False, sheet_name="input_status_p2")
-        out.to_excel(writer, index=False, sheet_name="output_reken")
-        pl.to_excel(writer,  index=False, sheet_name="output_plot")
-        pd.DataFrame([kpis]).to_excel(writer, index=False, sheet_name="KPIs")
+def export_to_excel(prefix: str, period: Period, params: dict[str, float], frames: dict[str, pd.DataFrame], kpis: dict[str, Any]) -> bytes:
+    """Schrijf invoer, resultaten, instellingen en KPI’s naar Excel (UTC)."""
+    meta = pd.DataFrame(
+        {
+            "prefix": [prefix],
+            "periode": [period.label],
+            "periode_start_utc": [period.start_utc.tz_localize(None)],
+            "periode_eind_utc": [period.end_utc.tz_localize(None)],
+            **{key: [value] for key, value in params.items()},
+        }
+    )
+
+    buffer = io.BytesIO()
+    with pd.ExcelWriter(buffer, engine="xlsxwriter", engine_kwargs={"options": {"strings_to_formulas": False, "strings_to_urls": False}}) as writer:
         meta.to_excel(writer, index=False, sheet_name="meta")
-    return buf.getvalue()
+        pd.DataFrame([kpis]).to_excel(writer, index=False, sheet_name="KPIs")
+        for name, frame in frames.items():
+            detz(frame).to_excel(writer, index=False, sheet_name=name[:31])
+    return buffer.getvalue()
 
 
-kpis = {
-    "prefix": CODE_PREFIX,
-    "periode": f"{start_utc} — {end_utc}",
-    "P1_draaiuren_uur": round(p1_hours, 2),
-    "P1_schakelingen": int(p1_sw),
-    "P1_debiet_per_uur_m3ph": round(p1_ratio, 1),
-    "P2_draaiuren_uur": round(p2_hours, 2),
-    "P2_schakelingen": int(p2_sw),
-    "P2_debiet_per_uur_m3ph": round(p2_ratio, 1),
-    "Totaal_draaiuren_uur": round(tot_hours, 2),
-    "Totaal_schakelingen": int(tot_sw),
-    "Totaal_debiet_per_uur_m3ph": round(ratio_tot, 1),
-}
 
-xls_bytes = export_to_excel(CODE_PREFIX, df_h, df_p1, df_p2, df_out, plot_df, kpis)
-st.download_button(
-    "⬇️ Exporteer naar Excel",
-    data=xls_bytes,
-    file_name=f"abba_{CODE_PREFIX}_{pd.Timestamp.now().strftime('%Y%m%d_%H%M')}.xlsx",
-    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-)
+# -----------------------------------------------------------------------------
+# UI
+# -----------------------------------------------------------------------------
+
+def shift_period(period: Period, fraction: float) -> None:
+    duration = period.end_utc - period.start_utc
+    shift = duration * fraction
+    start = (period.start_utc + shift).tz_convert(EU_TZ)
+    end = (period.end_utc + shift).tz_convert(EU_TZ)
+    queue_period_update(
+        start,
+        end,
+        f"Periode verschoven naar {start:%Y-%m-%d %H:%M} t/m {end:%Y-%m-%d %H:%M}",
+    )
+
+def render_sidebar() -> tuple[str, str, Period, str]:
+    """Beheer authenticatie, gemaalselectie en begrensde periode."""
+    with st.sidebar:
+        st.header("Authenticatie")
+        saved_token = st.session_state.get("__lizard_token__") or get_token_from_secrets()
+        token = st.text_input("Lizard API key", value=saved_token, type="password").strip()
+        st.session_state["__lizard_token__"] = token
+        if not token:
+            st.info("Voer een Lizard API key in om data op te halen.")
+            st.stop()
+
+        st.header("Gemaal")
+        pumps = list_pumpstations(token)
+        if pumps.empty:
+            prefix = st.text_input("Locatieprefix", value=st.session_state.get("__abba_prefix__", "115_8")).strip()
+        else:
+            selection_mode = st.radio("Selecteer op", ["naam", "code"], horizontal=True)
+            if selection_mode == "naam":
+                pumps_view = pumps.sort_values(["name", "code"], key=lambda s: s.str.casefold()).reset_index(drop=True)
+                label_col = "label_name"
+            else:
+                pumps_view = pumps.sort_values(["code", "name"], key=lambda s: s.str.casefold()).reset_index(drop=True)
+                label_col = "label_code"
+
+            # Keep the canonical selection separate from widget identity. A
+            # callback commits the new code before the next script run.
+            labels = pumps_view.drop_duplicates("code").set_index("code")[label_col].to_dict()
+            options = list(labels)
+            widget_key = "__abba_pump_" + selection_mode
+            current = st.session_state.get("__abba_prefix__")
+            st.session_state[widget_key] = current if current in labels else options[0]
+
+            def commit_pump():
+                st.session_state["__abba_prefix__"] = st.session_state[widget_key]
+
+            prefix = st.selectbox("Gemaal", options, key=widget_key,
+                                  format_func=labels.__getitem__, on_change=commit_pump)
+        st.session_state["__abba_prefix__"] = prefix
+
+        st.header("Periode")
+        ensure_period_state()
+        period_toast = st.session_state.pop("__abba_period_toast__", None)
+        if period_toast:
+            st.toast(period_toast)
+        if st.button("Terug naar afgelopen week"):
+            set_last_week_period()
+            st.rerun()
+
+        c1, c2 = st.columns(2)
+        with c1:
+            start_date = st.date_input("Startdatum", key="__abba_start_date__")
+            start_time = st.time_input("Starttijd", key="__abba_start_time__", step=timedelta(minutes=5))
+        with c2:
+            end_date = st.date_input("Einddatum", key="__abba_end_date__")
+            end_time = st.time_input("Eindtijd", key="__abba_end_time__", step=timedelta(minutes=5))
+
+        period = period_from_datetimes(start_date, start_time, end_date, end_time)
+        if period.start_utc >= period.end_utc:
+            st.error("Starttijd moet vóór eindtijd liggen.")
+            st.stop()
+        if period.end_utc - period.start_utc > pd.Timedelta(days=MAX_QUERY_DAYS):
+            st.error(f"De maximale opvraagperiode is {MAX_QUERY_DAYS} dagen. Kies een kortere periode.")
+            st.stop()
+
+        st.header("Grafiek")
+        graph_mode = "Pan"
+        b1, b2 = st.columns(2)
+        with b1:
+            if st.button("← halve periode"):
+                shift_period(period, -0.5)
+            if st.button("← hele periode"):
+                shift_period(period, -1.0)
+        with b2:
+            if st.button("halve periode →"):
+                shift_period(period, 0.5)
+            if st.button("hele periode →"):
+                shift_period(period, 1.0)
+
+    return token, prefix, period, graph_mode
+
+def render_header(prefix: str, period: Period) -> None:
+    left, middle, right = st.columns([1, 4, 1])
+    with left:
+        st.image("https://www.almere.nl/_assets/f20fb53eac3716ad4f374a5272077327/Images/logo-almere-turquoise.svg", width="stretch")
+    with middle:
+        st.title(f"ABBA-berekening gemaal {prefix}")
+        st.caption(f"periode {period.label} · Berekening van nonequidistant waterhoogtes op niveau A en B naar debiet")
+    with right:
+        st.image("https://nelen-schuurmans.nl/uploads/Lizard-header-case-1.jpg", width="stretch")
+
+
+def render_rain_analysis(df_out, precip, period, has_p2, df_p1, df_p2):
+    """Render optional analysis and return reproducible Excel tables."""
+    st.header("Neerslag en instroom")
+    with st.expander("Statistische analyse", expanded=False):
+        st.caption("Verkennende analyse van geschatte instroom, niet van individuele pompcapaciteit. Geen extra API-opvragen.")
+        if precip is None or precip.empty:
+            st.info("Geen neerslaggegevens beschikbaar.")
+            return {}
+        if not st.checkbox("Neerslaganalyse uitvoeren", value=True):
+            return {}
+        c1,c2,c3 = st.columns(3)
+        minutes = c1.selectbox("Aggregatie (minuten)", [15,30,60], index=2)
+        lag_hours = c2.selectbox("Maximale vertraging (uur)", [6,12,24,48], index=2)
+        unit = c3.selectbox("Eenheid raster (controleer bron)", ["mm/5 min", "mm/uur"])
+        st.caption("Aanname: rasterwaarden beschrijven de voorafgaande vijf minuten. Controleer eenheid en tijdlabel bij Lizard. De bestaande neerslaggrafiek is ongewijzigd.")
+        inflow = analysis_inflow(df_out, df_p1, df_p2, has_p2, BIT_INDEX_P1, BIT_INDEX_P2)
+        bins = aggregate(period.start_utc, period.end_utc, inflow, precip, minutes, unit)
+        lags = lag_correlations(bins, minutes, lag_hours)
+        usable = lags.dropna(subset=['pearson'])
+        st.caption(f"Volledige tijdvakken: {len(bins)} · geldige paren zonder vertraging: {int(lags.iloc[0]['n'])} · minimaal 24 paren en 5 natte tijdvakken per lag.")
+        settings = pd.DataFrame([{'interval_min':minutes,'max_lag_uur':lag_hours,'raster_eenheid':unit,'raster_tijdlabel':'einde 5-min interval (aanname)','min_debiet_dekking':.8,'max_meetgat_min':30,'max_interpolatieafstand_min':60,'min_paren':24,'min_natte_bins':5}])
+        frames = {'regen_instellingen':settings,'regen_tijdvakken':bins.reset_index(),'regen_correlatie':lags}
+        if usable.empty:
+            st.info("Onvoldoende variatie, neerslag of geldige meetparen. Kies een langere periode met regen; ontbrekende waarden worden niet als nul behandeld.")
+            return frames
+        best = usable.loc[usable.pearson.idxmax()]
+        default_lag = int(best.lag_minutes) if best.pearson>0 else 0
+        options = usable.lag_minutes.astype(int).tolist()
+        selected = st.selectbox("Vertraging voor detailanalyse (minuten)", options, index=options.index(default_lag) if default_lag in options else 0)
+        row = usable.loc[usable.lag_minutes==selected].iloc[0]
+        pairs = pd.concat([bins.neerslag_mm.shift(selected//minutes),bins.instroom_m3h],axis=1).dropna()
+        a,b = np.polyfit(pairs.neerslag_mm,pairs.instroom_m3h,1)
+        c1,c2,c3,c4 = st.columns(4)
+        c1.metric("Pearson r",f"{row.pearson:.2f}")
+        c2.metric("Spearman ρ",f"{row.spearman:.2f}")
+        c3.metric("R²",f"{row.pearson**2:.2f}")
+        c4.metric("Meetparen",int(row.n))
+        st.caption(f"Hoogste Pearson r: {best.pearson:.2f} bij {best.lag_minutes/60:g} uur. Alleen verkennend: meerdere geteste vertragingen en autocorrelatie kunnen de score verhogen.")
+        fig = go.Figure()
+        for col,label in [('pearson','Pearson'),('spearman','Spearman')]:
+            fig.add_scatter(x=lags.lag_minutes/60,y=lags[col],name=label,mode='lines+markers',customdata=lags.n,hovertemplate='%{x:.2f} uur · r=%{y:.2f} · n=%{customdata}<extra></extra>')
+        fig.add_vline(x=selected/60,line_dash='dash')
+        fig.update_layout(xaxis_title='Vertraging na regen (uur)',yaxis_title='Correlatie',yaxis_range=[-1,1],height=340)
+        st.plotly_chart(fig,width="stretch")
+        scatter=go.Figure(go.Scatter(x=pairs.neerslag_mm,y=pairs.instroom_m3h,mode='markers',name='Meetparen',marker={'opacity':.55}))
+        x=np.array([pairs.neerslag_mm.min(),pairs.neerslag_mm.max()])
+        scatter.add_scatter(x=x,y=a*x+b,mode='lines',name='Lineaire regressie')
+        scatter.update_layout(xaxis_title=f'Neerslag (mm/{minutes} min)',yaxis_title='Geschatte instroom (m³/uur)',height=340)
+        st.plotly_chart(scatter,width="stretch")
+        indicators = regression_indicators(row.pearson, a, b, minutes)
+        st.markdown(f"**{indicators['interpretatie']}** (Pearson r = {row.pearson:.2f}; vertraging {selected} min).")
+        st.caption(f"Regressie: Q = {b:.2f} {a:+.2f} × neerslag (mm/{minutes} min). "
+                   f"R² = {row.pearson**2:.2f}: aandeel verklaarde variatie binnen deze meetparen.")
+        c1,c2,c3,c4 = st.columns(4)
+        c1.metric("Instroom bij 0 mm (regressie)", f"{b:.2f} m³/u")
+        c2.metric("Verandering per mm", f"{a:+.2f} m³/u")
+        area = indicators['effectief_oppervlak_m2']
+        change = indicators['toename_bij_1_mm_pct']
+        c3.metric("Indicatief effectief oppervlak", f"{area:,.0f} m²" if np.isfinite(area) else "—")
+        c4.metric("Verandering bij 1 mm", f"{change:+.0f}%" if np.isfinite(change) else "—")
+        if a > 0:
+            st.write("Meer neerslag hangt in deze periode samen met een hogere geschatte instroom. Dit kan wijzen op regenafhankelijke afvoer.")
+        elif a < 0:
+            st.write("Meer neerslag hangt in deze periode samen met een lagere geschatte instroom; dit ondersteunt geen positieve regenrespons.")
+        else:
+            st.write("De regressie toont geen lineaire verandering van instroom met neerslag.")
+        st.caption(f"Het oppervlak is een indicatie uit de regressiehelling × {minutes}/60 uur × 1000, geen vastgesteld aangesloten oppervlak. "
+                   "De regressie is niet gecorrigeerd voor het dagelijkse droogweerpatroon. Samenhang is geen bewijs van een foutaansluiting. "
+                   "Bij een zwakke relatie of weinig meetparen zijn de afgeleide indicatoren onzeker.")
+        fig=make_subplots(specs=[[{'secondary_y':True}]])
+        fig.add_bar(x=bins.index.tz_convert(EU_TZ),y=bins.neerslag_mm,name='Neerslag',secondary_y=True)
+        fig.add_scatter(x=bins.index.tz_convert(EU_TZ),y=bins.instroom_m3h,name='Instroom',connectgaps=False,secondary_y=False)
+        fig.update_yaxes(title_text='m³/uur',secondary_y=False)
+        fig.update_yaxes(title_text=f'mm/{minutes} min',secondary_y=True)
+        fig.update_layout(height=360,barmode='overlay')
+        st.plotly_chart(fig,width="stretch")
+        frames['regen_regressie']=pd.DataFrame([{'lag_min':selected,'pearson':row.pearson,'spearman':row.spearman,'r2':row.pearson**2,'n':row.n,'helling':a,'intercept':b,**indicators}])
+        frames['regen_meetparen']=pairs.reset_index()
+        return frames
+
+
+def main() -> None:
+    """Orkestreer selectie, API, ABBA, grafieken, neerslaganalyse en Excel-export."""
+    token, prefix, period, graph_mode = render_sidebar()
+    render_header(prefix, period)
+
+    with st.spinner("Tijdseries ophalen…"):
+        ts_all = list_timeseries_for_prefix(token, prefix)
+    if ts_all.empty:
+        st.warning(f"Geen tijdseries gevonden voor `{prefix}`.")
+        st.stop()
+
+    water_df = preferred_timeseries(ts_all, "water")
+    p1_df = preferred_timeseries(ts_all, "p1")
+    p2_df = preferred_timeseries(ts_all, "p2")
+
+    st.subheader("Reeksen")
+    col_w, col_p1, col_p2 = st.columns(3)
+    with col_w:
+        uuid_water = select_timeseries("Waterhoogte (bij voorkeur LT5)", water_df, key=f"water_{prefix}")
+    with col_p1:
+        uuid_p1 = select_timeseries("Pompstatus P1", p1_df, key=f"p1_{prefix}")
+    with col_p2:
+        uuid_p2 = select_timeseries("Pompstatus P2", p2_df, optional=True, key=f"p2_{prefix}",
+                                     select_first_if_available=bool(not p2_df.empty and "P2" in str(p2_df.iloc[0]["location"]).upper()))
+
+    if uuid_p2 and uuid_p2 == uuid_p1:
+        st.error("Selecteer verschillende statusreeksen voor P1 en P2.")
+        st.stop()
+    if not uuid_water or not uuid_p1:
+        st.info("Kies minstens een waterhoogtereeks en pompstatus P1.")
+        st.stop()
+
+    row_w = water_df.loc[water_df["uuid"] == uuid_water].iloc[0]
+    loc_uuid_water = str(row_w.get("location_uuid", "") or "")
+
+    with st.spinner("Inputdata ophalen…"):
+        df_h = fetch_events(token, uuid_water, period.start_utc.isoformat(), period.end_utc.isoformat())
+        df_p1 = fetch_events(token, uuid_p1, period.start_utc.isoformat(), period.end_utc.isoformat())
+        df_p2 = fetch_events(token, uuid_p2, period.start_utc.isoformat(), period.end_utc.isoformat()) if uuid_p2 else pd.DataFrame()
+
+    extra = get_lt5_metadata(token, prefix)
+    st.subheader("ABBA-parameters")
+    col_a, col_b, col_o = st.columns(3)
+    with col_a:
+        a_peil = st.number_input("A-peil (max) [m NAP]", value=as_float(extra.get("meetniveau_abba_a"), -6.10), step=0.01, format="%.2f")
+    with col_b:
+        b_peil = st.number_input("B-peil (min) [m NAP]", value=as_float(extra.get("meetniveau_abba_b"), -6.20), step=0.01, format="%.2f")
+    with col_o:
+        opp = st.number_input("Oppervlakte [m²]", value=as_float(extra.get("oppervlakte"), 0.0), min_value=0.0, step=0.001, format="%.3f")
+
+    if opp <= 0 or a_peil <= b_peil:
+        st.error("Oppervlakte moet positief zijn en A-peil moet hoger zijn dan B-peil.")
+        st.stop()
+
+    with st.sidebar:
+        st.header("Debietfilter")
+        apply_clip = st.checkbox("Debietlijn clippen", value=False)
+
+    with st.spinner("ABBA berekenen…"):
+        df_out = abba_berekenen_noneq(df_h, df_p1, df_p2, a_peil, b_peil, opp, period)
+    if df_out.empty:
+        st.warning("Geen resultaten. Controleer inputreeksen, periode en metadata.")
+        st.stop()
+
+    clip_bounds: tuple[float, float] | None = None
+    if apply_clip:
+        base_parts = [df_out["debiet_in"].dropna()]
+        for col in ["debiet_pomp_P1", "debiet_pomp_P2"]:
+            if col in df_out.columns:
+                base_parts.append((-df_out[col]).where(df_out[col] < 0).dropna())
+        base = pd.concat(base_parts).dropna() if base_parts else pd.Series(dtype=float)
+        lo = float(base.quantile(0.05)) if not base.empty else 0.0
+        hi = float(base.quantile(0.95)) if not base.empty else 100.0
+        with st.sidebar:
+            d_lo = st.number_input("Debietlijn min (m³/uur)", value=round(max(0.0, lo), 2))
+            d_hi = st.number_input("Debietlijn max (m³/uur)", value=round(max(max(0.0, lo), hi), 2))
+        if d_hi <= d_lo:
+            st.sidebar.warning("Debietlijn max moet groter zijn dan min. Clippen is niet toegepast.")
+        else:
+            clip_bounds = (float(d_lo), float(d_hi))
+
+    precip = None
+    try:
+        location_detail = get_location_detail(token, loc_uuid_water) if loc_uuid_water else {}
+        coords = (location_detail.get("geometry") or {}).get("coordinates") if isinstance(location_detail.get("geometry"), dict) else None
+        if isinstance(coords, (list, tuple)) and len(coords) >= 2:
+            lon, lat = float(coords[0]), float(coords[1])
+            precip = fetch_precip_raster(token, lat, lon, period.start_utc.isoformat(), period.end_utc.isoformat())
+    except Exception:
+        precip = None
+    if precip is None or precip.empty:
+        st.warning("Geen neerslagdata beschikbaar; neerslaganalyse niet mogelijk.")
+
+    plot_df, precip_df = prepare_plot_data(df_out, precip)
+    if clip_bounds is not None:
+        plot_df = apply_debiet_clip_for_plot(plot_df, *clip_bounds)
+    kpis = calculate_kpis(df_out)
+
+    st.markdown("---")
+    k1, k2, k3 = st.columns(3)
+    k1.metric("Totaal draaiuren (P1 + P2)", f"{kpis['total_hours']:.2f} uur")
+    k2.metric("Totaal schakelingen (P1 + P2)", f"{kpis['total_switches']}")
+    k3.metric("Debiet / draaiuren", f"{kpis['total_ratio']:.1f} m³/uur")
+
+    fig = create_figure(plot_df, precip_df, graph_mode=graph_mode)
+    st.plotly_chart(
+        fig,
+        width="stretch",
+        config={"scrollZoom": True, "displaylogo": False},
+        key="abba_plot",
+    )
+
+    with st.expander("Details P1/P2"):
+        st.dataframe(
+            pd.DataFrame(
+                [
+                    {"pomp": "P1", "draaiuren": kpis["p1_hours"], "schakelingen": kpis["p1_switches"], "debiet_per_draaiuur_m3ph": kpis["p1_ratio"]},
+                    {"pomp": "P2", "draaiuren": kpis["p2_hours"], "schakelingen": kpis["p2_switches"], "debiet_per_draaiuur_m3ph": kpis["p2_ratio"]},
+                ]
+            ).round(2),
+            width="stretch",
+            hide_index=True,
+        )
+
+    analysis_frames = render_rain_analysis(df_out, precip, period, bool(uuid_p2), df_p1, df_p2)
+
+    export_kpis = {
+        "prefix": prefix,
+        "periode": period.label,
+        "P1_draaiuren_uur": round(kpis["p1_hours"], 2),
+        "P1_schakelingen": int(kpis["p1_switches"]),
+        "P1_debiet_per_uur_m3ph": round(kpis["p1_ratio"], 1),
+        "P2_draaiuren_uur": round(kpis["p2_hours"], 2),
+        "P2_schakelingen": int(kpis["p2_switches"]),
+        "P2_debiet_per_uur_m3ph": round(kpis["p2_ratio"], 1),
+        "Totaal_draaiuren_uur": round(kpis["total_hours"], 2),
+        "Totaal_schakelingen": int(kpis["total_switches"]),
+        "Totaal_debiet_per_uur_m3ph": round(kpis["total_ratio"], 1),
+    }
+    def build_export():
+        return export_to_excel(
+            prefix,
+            period,
+            {"A_peil": a_peil, "B_peil": b_peil, "oppervlakte_m2": opp},
+            {
+                "input_waterhoogte": df_h,
+                "input_status_p1": df_p1,
+                "input_status_p2": df_p2,
+                "output_reken": df_out,
+                "output_plot": plot_df,
+                "input_neerslag": precip if precip is not None else pd.DataFrame(),
+                **analysis_frames,
+            },
+            export_kpis,
+        )
+    st.download_button(
+        "⬇️ Exporteer naar Excel",
+        data=build_export,
+        on_click="ignore",
+        file_name=f"abba_{prefix}_{pd.Timestamp.now(tz=EU_TZ).strftime('%Y%m%d_%H%M')}.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
+
+
+if __name__ == "__main__":
+    main()
