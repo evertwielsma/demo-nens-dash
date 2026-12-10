@@ -25,7 +25,8 @@ from rain_analysis import aggregate, lag_correlations, analysis_inflow, regressi
 # -----------------------------------------------------------------------------
 st.set_page_config(page_title="ABBA Almere", page_icon="💧", layout="wide")
 
-APP_VERSION = "2026.14"
+APP_VERSION = "2026.15"
+DEFAULT_PUMP_NAME = "Achillesstraat"
 EU_TZ = ZoneInfo("Europe/Amsterdam")
 LIZARD_BASE = "https://flevoland.lizard.net/api/v4"
 RASTER_UUID_PRECIP = "730d6675-35dd-4a35-aa9b-bfb8155f9ca7"  # 5-min neerslag
@@ -695,7 +696,16 @@ def render_sidebar() -> tuple[str, str, Period, str]:
             options = list(labels)
             widget_key = "__abba_pump_" + selection_mode
             current = st.session_state.get("__abba_prefix__")
-            st.session_state[widget_key] = current if current in labels else options[0]
+            # Prefer Achillesstraat only when there is no valid saved selection.
+            preferred = pumps_view.loc[
+                pumps_view["name"].str.strip().str.casefold() == DEFAULT_PUMP_NAME.casefold(), "code"
+            ]
+            if preferred.empty:
+                preferred = pumps_view.loc[
+                    pumps_view["name"].str.contains(DEFAULT_PUMP_NAME, case=False, regex=False, na=False), "code"
+                ]
+            default_code = preferred.iloc[0] if not preferred.empty else options[0]
+            st.session_state[widget_key] = current if current in labels else default_code
 
             def commit_pump():
                 st.session_state["__abba_prefix__"] = st.session_state[widget_key]
@@ -751,7 +761,7 @@ def render_header(prefix: str, period: Period) -> None:
         st.image("https://www.almere.nl/_assets/f20fb53eac3716ad4f374a5272077327/Images/logo-almere-turquoise.svg", width="stretch")
     with middle:
         st.title(f"ABBA-berekening gemaal {prefix}")
-        st.caption(f"periode {period.label} · Berekening van nonequidistant waterhoogtes op niveau A en B naar debiet")
+        st.caption(f"Versie {APP_VERSION} · periode {period.label} · nonequidistant waterhoogte → debiet")
     with right:
         st.image("https://nelen-schuurmans.nl/uploads/Lizard-header-case-1.jpg", width="stretch")
 
