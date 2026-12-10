@@ -25,7 +25,7 @@ from rain_analysis import aggregate, lag_correlations, analysis_inflow, regressi
 # -----------------------------------------------------------------------------
 st.set_page_config(page_title="ABBA Almere", page_icon="💧", layout="wide")
 
-APP_VERSION = "2026.15"
+APP_VERSION = "2026.18"
 DEFAULT_PUMP_NAME = "Achillesstraat"
 EU_TZ = ZoneInfo("Europe/Amsterdam")
 LIZARD_BASE = "https://flevoland.lizard.net/api/v4"
@@ -655,6 +655,68 @@ def export_to_excel(prefix: str, period: Period, params: dict[str, float], frame
 # UI
 # -----------------------------------------------------------------------------
 
+
+def render_welcome_screen() -> None:
+    """Toon een eenvoudige startpagina zolang nog geen API-key is ingevuld."""
+    st.title("ABBA | Almere")
+    st.subheader("Inzicht in het functioneren van rioolgemalen")
+    st.write(
+        "Analyseer pompgedrag, debieten en de invloed van neerslag op het rioolstelsel van de gemeente Almere."
+    )
+    st.markdown("---")
+    st.markdown("**Aan de slag**")
+    st.write("Voer links je Lizard API-key in om het dashboard te openen.")
+
+    def card(title: str, description: str, svg: str) -> None:
+        # Native containers avoid Markdown interpreting indented HTML as code.
+        with st.container(border=True):
+            st.markdown(f"**{title}**")
+            st.caption(description)
+            # Static, local SVG; no user input or external resources.
+            st.image("data:image/svg+xml;base64," + base64.b64encode(svg.strip().encode()).decode(), width="stretch")
+
+    pump_svg = r"""
+    <svg viewBox="0 0 150 55" width="300" height="110" xmlns="http://www.w3.org/2000/svg">
+      <path d="M0 48 H10 V10 H22 V48 H38 V10 H50 V48 H58 V10 H70 V48 H100 V10 H114 V48 H130 V10 H140 V48 H150"
+            fill="none" stroke="#00A3A0" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+    </svg>
+    """
+    flow_svg = r"""
+    <svg viewBox="0 0 150 55" width="300" height="110" xmlns="http://www.w3.org/2000/svg">
+      <path d="M0 43 L10 30 L20 37 L30 15 L40 28 L50 18 L60 42 L70 28 L80 35 L90 10 L100 30 L110 22 L120 40 L130 15 L140 20 L150 29"
+            fill="none" stroke="#00A3A0" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    </svg>
+    """
+    rain_svg = r"""
+    <svg viewBox="0 0 300 90" width="300" height="90" xmlns="http://www.w3.org/2000/svg">
+      <path d="M5 80 H295" stroke="#bfcbd1" fill="none"/>
+      <g fill="#5698d7" opacity=".65"><rect x="30" y="65" width="12" height="15"/><rect x="48" y="45" width="12" height="35"/><rect x="66" y="12" width="12" height="68"/><rect x="84" y="30" width="12" height="50"/><rect x="102" y="59" width="12" height="21"/></g>
+      <path d="M5 75 L35 74 L65 73 L95 68 L120 53 L145 22 L165 15 L185 30 L210 51 L240 65 L270 72 L295 74" fill="none" stroke="#00A3A0" stroke-width="3" stroke-linejoin="round"/>
+    </svg>
+    """
+    stats_svg = r"""
+    <svg viewBox="0 0 300 90" width="300" height="90" xmlns="http://www.w3.org/2000/svg">
+      <path d="M12 5 V80 H295" fill="none" stroke="#bfcbd1"/>
+      <g fill="#00A3A0" opacity=".75"><circle cx="25" cy="70" r="3"/><circle cx="45" cy="58" r="3"/><circle cx="65" cy="67" r="3"/><circle cx="90" cy="44" r="3"/><circle cx="112" cy="55" r="3"/><circle cx="140" cy="35" r="3"/><circle cx="160" cy="48" r="3"/><circle cx="190" cy="24" r="3"/><circle cx="215" cy="35" r="3"/><circle cx="245" cy="10" r="3"/><circle cx="275" cy="20" r="3"/></g>
+      <path d="M20 75 L285 9" fill="none" stroke="#00A3A0" stroke-width="2"/>
+    </svg>
+    """
+
+    c1, c2 = st.columns(2)
+    with c1:
+        card("Pompbedrijf", "Draaiuren, schakelingen en pompdebieten.", pump_svg)
+    with c2:
+        card("ABBA-debietberekening", "Instroom en pompdebiet afgeleid uit waterhoogtemetingen.", flow_svg)
+    c3, c4 = st.columns(2)
+    with c3:
+        card("Neerslaganalyse", "Inzicht in regenafhankelijke instroom en reactietijd.", rain_svg)
+    with c4:
+        card("Statistiek & export", "Correlatie, hydrologische indicatoren en Excel-export.", stats_svg)
+    st.caption("Illustratieve grafieken · geen werkelijke meetgegevens")
+    st.divider()
+    st.caption("Ontwikkeld door Nelen & Schuurmans")
+
+
 def shift_period(period: Period, fraction: float) -> None:
     duration = period.end_utc - period.start_utc
     shift = duration * fraction
@@ -666,7 +728,7 @@ def shift_period(period: Period, fraction: float) -> None:
         f"Periode verschoven naar {start:%Y-%m-%d %H:%M} t/m {end:%Y-%m-%d %H:%M}",
     )
 
-def render_sidebar() -> tuple[str, str, Period, str]:
+def render_sidebar() -> tuple[str, str, Period | None, str]:
     """Beheer authenticatie, gemaalselectie en begrensde periode."""
     with st.sidebar:
         st.header("Authenticatie")
@@ -675,7 +737,7 @@ def render_sidebar() -> tuple[str, str, Period, str]:
         st.session_state["__lizard_token__"] = token
         if not token:
             st.info("Voer een Lizard API key in om data op te halen.")
-            st.stop()
+            return "", "", None, "Pan"
 
         st.header("Gemaal")
         pumps = list_pumpstations(token)
@@ -756,14 +818,9 @@ def render_sidebar() -> tuple[str, str, Period, str]:
     return token, prefix, period, graph_mode
 
 def render_header(prefix: str, period: Period) -> None:
-    left, middle, right = st.columns([1, 4, 1])
-    with left:
-        st.image("https://www.almere.nl/_assets/f20fb53eac3716ad4f374a5272077327/Images/logo-almere-turquoise.svg", width="stretch")
-    with middle:
-        st.title(f"ABBA-berekening gemaal {prefix}")
-        st.caption(f"Versie {APP_VERSION} · periode {period.label} · nonequidistant waterhoogte → debiet")
-    with right:
-        st.image("https://nelen-schuurmans.nl/uploads/Lizard-header-case-1.jpg", width="stretch")
+    """Toon de dashboardtitel zonder externe logo's, in lijn met het startscherm."""
+    st.title(f"ABBA | Almere — gemaal {prefix}")
+    st.caption(f"Periode {period.label} · nonequidistant waterhoogte → debiet · Versie {APP_VERSION}")
 
 
 def render_rain_analysis(df_out, precip, period, has_p2, df_p1, df_p2):
@@ -850,6 +907,9 @@ def render_rain_analysis(df_out, precip, period, has_p2, df_p1, df_p2):
 def main() -> None:
     """Orkestreer selectie, API, ABBA, grafieken, neerslaganalyse en Excel-export."""
     token, prefix, period, graph_mode = render_sidebar()
+    if not token or period is None:
+        render_welcome_screen()
+        return
     render_header(prefix, period)
 
     with st.spinner("Tijdseries ophalen…"):
